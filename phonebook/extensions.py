@@ -10,6 +10,26 @@ EXTENSION_KEYS = ("extension", "extensionId", "extension_id", "number", "user_ex
 NAME_KEYS = ("name", "display_name", "displayname", "description")
 
 
+def hidden_extensions(payload: Any, tag: str) -> set[str]:
+    """Read Userman's extension-to-account mapping, never publishing account metadata."""
+    # FreePBX serializes an empty PHP mapping as [] rather than {}.
+    if payload == []:
+        return set()
+    if not isinstance(payload, dict):
+        raise UpstreamError("FreePBX User Management API returned invalid extension metadata")
+    hidden = set()
+    for extension, account in payload.items():
+        if (
+            not isinstance(account, dict)
+            or "description" not in account
+            or not isinstance(account["description"], (str, type(None)))
+        ):
+            raise UpstreamError("FreePBX User Management API returned invalid extension metadata")
+        if tag and tag.casefold() in (account["description"] or "").casefold():
+            hidden.add(extension)
+    return hidden
+
+
 def _select_path(payload: Any, path: str) -> Any:
     selected = payload
     for part in path.split("."):

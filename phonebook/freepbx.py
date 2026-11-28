@@ -13,7 +13,7 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_ope
 
 from .config import Config
 from .errors import UpstreamError
-from .extensions import normalize_extensions
+from .extensions import hidden_extensions, normalize_extensions
 
 
 LOGGER = logging.getLogger("phonebook")
@@ -63,13 +63,16 @@ class FreePBXClient:
             token_url = urlunsplit(
                 (parts.scheme, parts.netloc, parts.path.rsplit("/", 1)[0] + "/token", "", "")
             )
+            scope = "gql:core:read"
+            if self.config.phonebook_hide_tag:
+                scope += " rest:userman:read"
             request = Request(
                 token_url,
                 data=urlencode({
                     "grant_type": "client_credentials",
                     "client_id": self.config.client_id,
                     "client_secret": self.config.client_secret,
-                    "scope": "gql:core:read",
+                    "scope": scope,
                 }).encode("utf-8"),
                 headers={"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"},
                 method="POST",
@@ -110,7 +113,25 @@ class FreePBXClient:
             headers=headers,
             method="POST",
         )
-        return normalize_extensions(self._request_json(request, "API"))
+        extensions = normalize_extensions(self._request_json(request, "API"))
+        if not self.config.phonebook_hide_tag:
+            return extensions
+
+        parts = urlsplit(self.config.api_url)
+        metadata_url = urlunsplit((
+            parts.scheme, parts.netloc,
+            parts.path.rsplit("/", 1)[0] + "/rest/userman/extensions", "", "",
+        ))
+        metadata_request = Request(
+            metadata_url,
+            headers={"Accept": "application/json", "Authorization": self._authorization()},
+            method="GET",
+        )
+        hidden = hidden_extensions(
+            self._request_json(metadata_request, "User Management API"),
+            self.config.phonebook_hide_tag,
+        )
+        return [entry for entry in extensions if entry["extension"] not in hidden]
 
     def _request_json(self, request: Request, endpoint: str) -> Any:
         try:
@@ -122,7 +143,7 @@ class FreePBXClient:
         except HTTPError as error:
             # Error bodies can echo secrets; never expose them in logs or public responses.
             error.close()
-            if endpoint == "API" and error.code == 401:
+            if endpoint != "token endpoint" and error.code == 401:
                 with self._token_lock:
                     self._token_expires_at = 0.0
             raise UpstreamError(f"FreePBX {endpoint} returned HTTP {error.code}") from None

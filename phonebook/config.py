@@ -18,6 +18,7 @@ class Config:
     port: int = 8080
     tls_verify: bool = True
     log_level: str = "INFO"
+    phonebook_hide_tag: str = ""
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -39,6 +40,7 @@ class Config:
             port=_positive_int("PORT", cls.port),
             tls_verify=json.loads(os.getenv("FREEPBX_TLS_VERIFY", json.dumps(cls.tls_verify)).strip().lower()),
             log_level=os.getenv("LOG_LEVEL", cls.log_level).upper(),
+            phonebook_hide_tag=os.getenv("FREEPBX_PHONEBOOK_HIDE_TAG", cls.phonebook_hide_tag).strip(),
         )
 
 

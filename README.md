@@ -46,6 +46,57 @@ The authentication header is hardcoded to `Authorization`; its name is not confi
 
 Each source record must include one of `extension`, `extensionId`, `extension_id`, `number`, or `user_extension`. Names are read from `name`, `display_name`, `displayname`, or `description`, including those fields inside a nested `user` object.
 
+### Hide selected extensions using FreePBX metadata
+
+Visibility filtering is opt-in. Set `FREEPBX_PHONEBOOK_HIDE_TAG` to
+`[phonebook:hidden]` in `.env`, and add `rest:userman:read` alongside
+`gql:core:read` in the API application's allowed scopes. Restart the service
+or recreate the container after changing its environment.
+
+In FreePBX, open **Admin > User Management**, edit the account linked to the
+extension, and add `[phonebook:hidden]` to its **Description**. Verify that
+the account's **Primary Linked Extension** is the number to hide, then save.
+Remove the tag to show it again. Use the User Management account description,
+not the extension's display name or caller ID. The tag is an application
+convention, not a built-in FreePBX visibility flag; it does not disable calling.
+Extensions without a linked User Management account need one to use this filter.
+
+When enabled, each cache refresh also reads
+`GET /admin/api/api/rest/userman/extensions` on the same PBX, deriving the URL
+from `FREEPBX_API_URL`. FreePBX 17 returns an extension-to-account mapping with
+`description` metadata. A literal, case-insensitive occurrence of the configured
+tag hides that primary extension from **all three directory endpoints**.
+Unlinked and untagged extensions remain visible; usernames are not used to
+guess extension numbers. Descriptions and account details are not published.
+This does not test SIP registration or online status.
+
+An empty or unset `FREEPBX_PHONEBOOK_HIDE_TAG` preserves the original behavior:
+all extensions are shown, no REST metadata request is made, and no extra scope
+is requested. With filtering enabled, a failed or malformed metadata response
+fails the refresh rather than silently publishing an unfiltered directory.
+The existing stale-cache fallback still applies; changes become visible after
+a successful refresh and the phone's own directory update.
+
+The core extension GraphQL schema does not expose a general-purpose tag or
+User Management group-membership field. The User Management REST extension
+mapping provides the description used here. Upstream schema references:
+[core extensions](https://github.com/FreePBX/core/blob/release/17.0/Api/Gql/Extensions.php)
+and [User Management REST](https://github.com/FreePBX/userman/blob/release/17.0/Api/Rest/Userman.php).
+
+The checkboxes in FreePBX's extension list are call features, not visibility flags:
+
+| Item | Meaning |
+| --- | --- |
+| CW | Call Waiting |
+| DND | Do Not Disturb |
+| FM/FM | Find Me / Follow Me |
+| CF | Call Forward (unconditional) |
+| CFB | Call Forward on Busy |
+| CFU | Call Forward on Unavailable |
+
+Do not change these to hide contacts: they affect call handling and do not
+reliably indicate whether an extension belongs in a phonebook.
+
 ## Run
 
 ```bash
@@ -112,7 +163,7 @@ this service, so use its manual update or scheduled refresh to see changes.
 
 `GET /poly/000000000000-directory.xml` returns a Poly UC
 Software directory: `directory > item_list > item`. Each item contains `fn`
-(first name), `ln` (remaining name), `ct` (dial string).
+(first name), `ln` (remaining name), `ct` (dial string), and `lb` (full-name label).
 Names and labels are limited to 40 UTF-8 bytes without splitting characters;
 invalid XML characters in names are removed and XML syntax is escaped.
 Empty names fall back to the dial string. Optional speed-dial, ringtone,

@@ -14,7 +14,7 @@ from urllib.request import urlopen
 from phonebook.cache import ExtensionCache
 from phonebook.config import Config
 from phonebook.errors import ConfigurationError, UpstreamError
-from phonebook.extensions import normalize_extensions
+from phonebook.extensions import hidden_extensions, normalize_extensions
 from phonebook.freepbx import FreePBXClient
 from phonebook.renderers import render_c60_phonebook, render_yealink_phonebook
 from phonebook.server import create_server
@@ -50,6 +50,14 @@ class TLSConfigurationTests(unittest.TestCase):
 
     def test_log_level_is_read_and_uppercased(self):
         self.assertEqual(self.config_from_env(LOG_LEVEL="debug").log_level, "DEBUG")
+
+    def test_hide_tag_is_opt_in_and_trimmed(self):
+        self.assertEqual(self.config_from_env().phonebook_hide_tag, "")
+        self.assertEqual(self.config_from_env(FREEPBX_PHONEBOOK_HIDE_TAG="  ").phonebook_hide_tag, "")
+        self.assertEqual(
+            self.config_from_env(FREEPBX_PHONEBOOK_HIDE_TAG=" [phonebook:hidden] ").phonebook_hide_tag,
+            "[phonebook:hidden]",
+        )
 
     def test_boolean_values(self):
         for raw in ("true", " TRUE "):
@@ -202,6 +210,97 @@ class OAuthTests(unittest.TestCase):
             self.assertEqual(open_url.call_count, 4)
 
 
+class VisibilityTests(unittest.TestCase):
+    response = OAuthTests.response
+    token = OAuthTests.token
+
+    def setUp(self):
+        self.config = Config(
+            api_url="https://pbx.example.test/admin/api/api/gql",
+            client_id="test-client", client_secret="test-secret",
+            phonebook_hide_tag="[phonebook:hidden]",
+        )
+
+    def test_filters_using_userman_metadata_and_adds_read_scope(self):
+        client = FreePBXClient(self.config)
+        records = [
+            {"extensionId": "00101", "user": {"name": "Hidden"}},
+            {"extensionId": "102", "user": {"name": "Visible"}},
+            {"extensionId": "103", "user": {"name": "No linked account"}},
+        ]
+        metadata = {
+            "00101": {"id": "1", "username": "not-an-extension", "description": "Retired [PHONEBOOK:HIDDEN]"},
+            "102": {"id": "2", "username": "alice", "description": None},
+        }
+        with patch.object(client._opener, "open", side_effect=[
+            self.response(self.token()), self.response(graphql_payload(records)), self.response(metadata),
+        ]) as open_url:
+            self.assertEqual(client.fetch_extensions(), [
+                {"extension": "102", "name": "Visible"},
+                {"extension": "103", "name": "No linked account"},
+            ])
+        calls = open_url.call_args_list
+        self.assertEqual(parse_qs(calls[0].args[0].data.decode())["scope"],
+                         ["gql:core:read rest:userman:read"])
+        request = calls[2].args[0]
+        self.assertEqual(request.full_url, "https://pbx.example.test/admin/api/api/rest/userman/extensions")
+        self.assertEqual(request.method, "GET")
+        self.assertIsNone(request.data)
+        self.assertEqual(request.get_header("Authorization"), "Bearer test-access-token")
+        self.assertEqual(calls[2].kwargs["timeout"], self.config.request_timeout_seconds)
+
+    def test_empty_metadata_and_literal_case_insensitive_tag(self):
+        for payload in ({}, []):
+            self.assertEqual(hidden_extensions(payload, "[hidden]"), set())
+        metadata = {
+            "101": {"description": "[HIDDEN]"},
+            "102": {"description": "hidden"},
+            "103": {"description": "[hidden-other]"},
+            "104": {"description": ""},
+            "105": {"description": None},
+        }
+        self.assertEqual(hidden_extensions(metadata, "[hidden]"), {"101"})
+        self.assertEqual(hidden_extensions(metadata, ""), set())
+
+    def test_invalid_or_unauthorized_metadata_fails_refresh(self):
+        for payload in (None, False, [None], {"status": False, "message": "unauthorized"},
+                        {"101": None}, {"101": {}}, {"101": {"description": []}}):
+            with self.subTest(payload=payload):
+                client = FreePBXClient(self.config)
+                with patch.object(client._opener, "open", side_effect=[
+                    self.response(self.token()), self.response(graphql_payload([])), self.response(payload),
+                ]):
+                    with self.assertRaisesRegex(UpstreamError, "invalid extension metadata"):
+                        client.fetch_extensions()
+
+    def test_metadata_http_failure_is_sanitized_and_invalidates_token(self):
+        client = FreePBXClient(self.config)
+        with patch.object(client._opener, "open", side_effect=[
+            self.response(self.token()), self.response(graphql_payload([])),
+            HTTPError(self.config.api_url, 401, "secret metadata", {}, io.BytesIO(b"secret metadata")),
+        ]):
+            with self.assertRaisesRegex(UpstreamError, "User Management API returned HTTP 401") as caught:
+                client.fetch_extensions()
+        self.assertNotIn("secret metadata", str(caught.exception))
+        self.assertEqual(client._token_expires_at, 0)
+
+    def test_metadata_failure_keeps_filtered_snapshot(self):
+        client = FreePBXClient(self.config)
+        records = [{"extensionId": "101"}, {"extensionId": "102"}]
+        with patch.object(client._opener, "open", side_effect=[
+            self.response(self.token()), self.response(graphql_payload(records)),
+            self.response({"101": {"description": "[phonebook:hidden]"}}),
+            self.response(graphql_payload(records)), self.response({"status": False}),
+        ]):
+            cache = ExtensionCache(client.fetch_extensions, 60)
+            first = cache.get()
+            cache._expires_at = 0
+            stale = cache.get()
+        self.assertEqual(first["extensions"], [{"extension": "102", "name": "102"}])
+        self.assertTrue(stale["stale"])
+        self.assertEqual(stale["extensions"], first["extensions"])
+
+
 class NormalizeExtensionsTests(unittest.TestCase):
     def test_normalizes_nested_records_and_sorts_numerically(self):
         payload = graphql_payload([
@@ -301,8 +400,9 @@ class C60PhonebookTests(unittest.TestCase):
         self.assertEqual(len(entries), 2)
         for entry, record in zip(entries, records):
             self.assertEqual(entry.tag, "item")
-            self.assertEqual([child.tag for child in entry], ["fn", "ln", "ct"])
+            self.assertEqual([child.tag for child in entry], ["fn", "ln", "ct", "lb"])
             self.assertEqual(entry.findtext("ct"), record["extension"])
+            self.assertEqual(entry.findtext("lb"), record["name"])
         self.assertEqual(entries[0].findtext("fn"), "Álice")
         self.assertEqual(entries[0].findtext("ln"), '& <Team> "Support"')
         self.assertEqual(entries[1].findtext("ln"), "")
@@ -319,7 +419,8 @@ class C60PhonebookTests(unittest.TestCase):
         entry = ET.fromstring(body).find("item_list/item")
         self.assertEqual(entry.findtext("fn"), "A" + "é" * 19)
         self.assertEqual(entry.findtext("ln"), "😀" * 10)
-        for tag in ("fn", "ln"):
+        self.assertEqual(entry.findtext("lb"), "A" + "é" * 19)
+        for tag in ("fn", "ln", "lb"):
             self.assertLessEqual(len(entry.findtext(tag).encode("utf-8")), 40)
 
     def test_blank_name_falls_back_to_contact(self):
@@ -327,6 +428,7 @@ class C60PhonebookTests(unittest.TestCase):
             {"name": " \x00 ", "extension": "00102"},
         ])).find("item_list/item")
         self.assertEqual(entry.findtext("fn"), "00102")
+        self.assertEqual(entry.findtext("lb"), "00102")
 
     def test_invalid_and_duplicate_contacts_are_skipped_without_repair(self):
         records = [
@@ -528,6 +630,7 @@ class ApiIntegrationTests(unittest.TestCase):
             self.assertEqual(response.headers["Content-Type"], "text/xml; charset=utf-8")
             self.assertEqual(int(response.headers["Content-Length"]), len(body))
             entry = ET.fromstring(body).find("item_list/item")
+            self.assertEqual(entry.findtext("lb"), snapshot["extensions"][0]["name"])
             self.assertEqual(entry.findtext("ct"), "101")
         with urlopen(base_url + "/yealink.xml") as response:
             self.assertEqual(response.status, 200)
