@@ -52,7 +52,6 @@ def render_c60_phonebook(extensions: list[dict[str, str]]) -> bytes:
             ("fn", _poly_name(parts[0])),
             ("ln", _poly_name(parts[1]) if len(parts) > 1 else ""),
             ("ct", contact),
-            ("lb", _poly_name(name)),
         ):
             ET.SubElement(entry, tag).text = value
         entry_size = len(ET.tostring(entry, encoding="utf-8", short_empty_elements=False))

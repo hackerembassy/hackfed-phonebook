@@ -112,7 +112,7 @@ this service, so use its manual update or scheduled refresh to see changes.
 
 `GET /poly/000000000000-directory.xml` returns a Poly UC
 Software directory: `directory > item_list > item`. Each item contains `fn`
-(first name), `ln` (remaining name), `ct` (dial string), and `lb` (full-name label).
+(first name), `ln` (remaining name), `ct` (dial string).
 Names and labels are limited to 40 UTF-8 bytes without splitting characters;
 invalid XML characters in names are removed and XML syntax is escaped.
 Empty names fall back to the dial string. Optional speed-dial, ringtone,

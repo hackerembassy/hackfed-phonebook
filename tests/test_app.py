@@ -301,9 +301,8 @@ class C60PhonebookTests(unittest.TestCase):
         self.assertEqual(len(entries), 2)
         for entry, record in zip(entries, records):
             self.assertEqual(entry.tag, "item")
-            self.assertEqual([child.tag for child in entry], ["fn", "ln", "ct", "lb"])
+            self.assertEqual([child.tag for child in entry], ["fn", "ln", "ct"])
             self.assertEqual(entry.findtext("ct"), record["extension"])
-            self.assertEqual(entry.findtext("lb"), record["name"])
         self.assertEqual(entries[0].findtext("fn"), "Álice")
         self.assertEqual(entries[0].findtext("ln"), '& <Team> "Support"')
         self.assertEqual(entries[1].findtext("ln"), "")
@@ -320,8 +319,7 @@ class C60PhonebookTests(unittest.TestCase):
         entry = ET.fromstring(body).find("item_list/item")
         self.assertEqual(entry.findtext("fn"), "A" + "é" * 19)
         self.assertEqual(entry.findtext("ln"), "😀" * 10)
-        self.assertEqual(entry.findtext("lb"), "A" + "é" * 19)
-        for tag in ("fn", "ln", "lb"):
+        for tag in ("fn", "ln"):
             self.assertLessEqual(len(entry.findtext(tag).encode("utf-8")), 40)
 
     def test_blank_name_falls_back_to_contact(self):
@@ -329,7 +327,6 @@ class C60PhonebookTests(unittest.TestCase):
             {"name": " \x00 ", "extension": "00102"},
         ])).find("item_list/item")
         self.assertEqual(entry.findtext("fn"), "00102")
-        self.assertEqual(entry.findtext("lb"), "00102")
 
     def test_invalid_and_duplicate_contacts_are_skipped_without_repair(self):
         records = [
@@ -531,7 +528,6 @@ class ApiIntegrationTests(unittest.TestCase):
             self.assertEqual(response.headers["Content-Type"], "text/xml; charset=utf-8")
             self.assertEqual(int(response.headers["Content-Length"]), len(body))
             entry = ET.fromstring(body).find("item_list/item")
-            self.assertEqual(entry.findtext("lb"), snapshot["extensions"][0]["name"])
             self.assertEqual(entry.findtext("ct"), "101")
         with urlopen(base_url + "/yealink.xml") as response:
             self.assertEqual(response.status, 200)
