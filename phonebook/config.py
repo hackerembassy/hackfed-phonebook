@@ -8,9 +8,6 @@ from datetime import datetime
 from .errors import ConfigurationError
 
 
-HACKFED_URL = "https://directory.hackfed.org/telephony.json"
-
-
 @dataclass(frozen=True)
 class Config:
     api_url: str

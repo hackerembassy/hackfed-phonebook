@@ -936,14 +936,14 @@ class ApiIntegrationTests(unittest.TestCase):
         self.assertFalse(payload["stale"])
         self.assertIsNotNone(payload["updated_at"])
 
-    def test_extensions_includes_hackfed_metadata_on_fresh_and_stale_snapshots(self):
+    def test_extensions_preserves_metadata_on_stale_snapshots(self):
         url = f"http://127.0.0.1:{self.service.server_port}/extensions"
         extensions = [{"extension": "001", "name": "Alice"}]
         with patch.object(self.fetch_extensions, "side_effect", [
             extensions, UpstreamError("temporary failure"),
         ]), patch.object(
-            Config, "timezone", new_callable=PropertyMock, side_effect=["+04", "+05"]
-        ):
+            Config, "timezone", new_callable=PropertyMock, return_value="+04"
+        ) as timezone:
             with urlopen(url) as response:
                 fresh = json.load(response)
             self.cache._expires_at = 0
@@ -962,7 +962,8 @@ class ApiIntegrationTests(unittest.TestCase):
             "prefix": "+7509101",
             "extensions": extensions,
         })
-        self.assertEqual(stale, {**fresh, "timezone": "+05", "stale": True})
+        self.assertEqual(stale, {**fresh, "stale": True})
+        timezone.assert_called_once_with()
         self.hackfed.assert_called_once()
 
     def test_slow_refresh_serves_previous_directory_and_health(self):
@@ -1004,7 +1005,8 @@ class ApiIntegrationTests(unittest.TestCase):
         self.assertEqual(self.fetch_extensions.call_count, 2)
         self.assertEqual(self.hackfed.call_count, 2)
 
-    def test_hackfed_failure_falls_back_to_local_contacts_and_retries_on_refresh(self):
+    @patch.object(Config, "timezone", new_callable=PropertyMock, side_effect=["+04", "+05"])
+    def test_hackfed_failure_falls_back_to_local_contacts_and_retries_on_refresh(self, timezone):
         self.hackfed.side_effect = [URLError("unreachable"), self.response(hackfed_payload())]
         url = f"http://127.0.0.1:{self.service.server_port}/extensions"
         with self.assertLogs("phonebook", level="WARNING"), urlopen(url) as response:
@@ -1019,6 +1021,8 @@ class ApiIntegrationTests(unittest.TestCase):
             refreshed = json.load(response)
         self.assertFalse(refreshed["stale"])
         self.assertEqual(local["org_id"], "xkem")
+        self.assertEqual(local["timezone"], "+04")
+        self.assertEqual(refreshed["timezone"], "+05")
         self.assertNotIn("org_name", local)
         self.assertNotIn("exchange_id", local)
         self.assertNotIn("prefix", local)

@@ -8,8 +8,11 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from .config import HACKFED_URL, Config
+from .config import Config
 from .errors import UpstreamError
+
+
+HACKFED_URL = "https://directory.hackfed.org/telephony.json"
 
 
 class _DirectoryRedirect(HTTPRedirectHandler):

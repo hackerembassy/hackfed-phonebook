@@ -17,7 +17,7 @@ from .renderers import render_c60_phonebook, render_yealink_phonebook
 LOGGER = logging.getLogger("phonebook")
 
 
-def make_handler(cache: ExtensionCache, config: Config) -> type[BaseHTTPRequestHandler]:
+def make_handler(cache: ExtensionCache) -> type[BaseHTTPRequestHandler]:
     xml_renderers = {
         "/yealink.xml": render_yealink_phonebook,
         "/poly/000000000000-directory.xml": render_c60_phonebook,
@@ -33,7 +33,6 @@ def make_handler(cache: ExtensionCache, config: Config) -> type[BaseHTTPRequestH
                         contacts = phone_contacts(snapshot["extensions"], snapshot.get("prefix"))
                         self._send_body(200, renderer(contacts), "text/xml; charset=utf-8")
                     else:
-                        snapshot["timezone"] = config.timezone
                         self._send_json(200, snapshot)
                 except (ConfigurationError, UpstreamError) as error:
                     LOGGER.error("Unable to load phonebook: %s", error)
@@ -67,20 +66,22 @@ def make_handler(cache: ExtensionCache, config: Config) -> type[BaseHTTPRequestH
 def create_server(config: Config, client: FreePBXClient | None = None) -> ThreadingHTTPServer:
     api_client = client or FreePBXClient(config)
 
-    def fetch_metadata() -> dict[str, str | None]:
+    def fetch_metadata() -> dict[str, str]:
+        metadata = {"timezone": config.timezone}
         if not config.hackfed_org_id:
-            return {}
+            return metadata
+        metadata["org_id"] = config.hackfed_org_id
         try:
             exchange = fetch_exchange(config)
         except UpstreamError as error:
             LOGGER.warning("Using local extensions without Hackfed metadata: %s", error)
-            return {"org_id": config.hackfed_org_id}
+            return metadata
         return {
-            "org_id": config.hackfed_org_id,
+            **metadata,
             "org_name": exchange.org_name,
             "exchange_id": exchange.exchange_id,
             "prefix": exchange.prefix,
         }
 
     cache = ExtensionCache(api_client.fetch_extensions, config.cache_ttl_seconds, fetch_metadata)
-    return ThreadingHTTPServer((config.host, config.port), make_handler(cache, config))
+    return ThreadingHTTPServer((config.host, config.port), make_handler(cache))

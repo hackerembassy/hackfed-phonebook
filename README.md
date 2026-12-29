@@ -38,13 +38,14 @@ The JSON response contains only `extensions`, `updated_at`, `stale` and
 zeros.
 
 The service reads the public [Hackfed telephony directory](https://directory.hackfed.org/telephony.json)
-once per cache refresh. The URL is fixed in `phonebook/config.py`. The request
+once per cache refresh. The URL is fixed in `phonebook/hackfed.py`. The request
 uses verified HTTPS and sends no FreePBX credentials or contact data.
 Redirects must use HTTPS and keep the original host and port.
 The service matches `orgs[].orgId` and then `exchanges[].id` within that
 organization. Only the selected exchange supplies the dialing prefix.
 
-The `/extensions` response reports the current OS time zone in `timezone`.
+The `/extensions` response reports the OS time zone at the last successful
+cache refresh in `timezone`.
 Python may return an offset such as `+04` or an abbreviation such as `UTC`.
 In a container, this reflects the container's time zone, which may differ
 from the host's.
@@ -147,6 +148,7 @@ Example response for `GET /extensions`
 
 ```json
 {
+  "timezone": "+04",
   "org_id": "xkem",
   "org_name": "Hacker Embassy",
   "exchange_id": "primary",
@@ -156,8 +158,7 @@ Example response for `GET /extensions`
   "extensions": [
     {"extension": "100", "name": "Alice Smith"},
     {"extension": "101", "name": "Bob Jones"}
-  ],
-  "timezone": "+04"
+  ]
 }
 ```
 
