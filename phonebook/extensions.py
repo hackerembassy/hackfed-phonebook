@@ -10,6 +10,17 @@ EXTENSION_KEYS = ("extension", "extensionId", "extension_id", "number", "user_ex
 NAME_KEYS = ("name", "display_name", "displayname", "description")
 
 
+def phone_contacts(extensions: list[dict[str, str]], prefix: str | None) -> list[dict[str, str]]:
+    """Prefix local numbers for phones without changing the cached contacts."""
+    contacts = []
+    for contact in extensions:
+        number = contact["extension"]
+        if prefix and number.isascii() and number.isdigit():
+            number = prefix + number
+        contacts.append({**contact, "extension": number})
+    return contacts
+
+
 def hidden_extensions(payload: Any, tag: str) -> set[str]:
     """Read Userman's extension-to-account mapping, never publishing account metadata."""
     # FreePBX serializes an empty PHP mapping as [] rather than {}.
@@ -58,6 +69,16 @@ def _first_text(record: dict[str, Any], keys: tuple[str, ...]) -> str:
     return ""
 
 
+def _extension_sort_key(contact: dict[str, str]) -> tuple[int, int | str]:
+    number = contact["extension"]
+    if not number.isdigit():
+        return 1, number.casefold()
+    try:
+        return 0, int(number)
+    except ValueError:
+        raise UpstreamError("FreePBX returned an invalid numeric extension") from None
+
+
 def normalize_extensions(payload: Any) -> list[dict[str, str]]:
     if isinstance(payload, dict) and payload.get("errors"):
         raise UpstreamError("FreePBX GraphQL returned errors")
@@ -81,10 +102,4 @@ def normalize_extensions(payload: Any) -> list[dict[str, str]]:
             name = extension
         extensions[extension] = {"extension": extension, "name": name}
 
-    return sorted(
-        extensions.values(),
-        key=lambda item: (
-            0 if item["extension"].isdigit() else 1,
-            int(item["extension"]) if item["extension"].isdigit() else item["extension"].casefold(),
-        ),
-    )
+    return sorted(extensions.values(), key=_extension_sort_key)

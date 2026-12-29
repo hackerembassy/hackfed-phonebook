@@ -1,6 +1,6 @@
-# FreePBX Phonebook
+# Hackfed Phonebook
 
-A minimal, read-only HTTP service that retrieves extensions from a FreePBX 17 API endpoint and exposes them as normalized JSON, a Yealink XML remote phonebook, and a Poly Trio C60 XML directory. It runs with Podman, has no database, and has no Python dependencies outside the standard library.
+A read-only HTTP service that combines FreePBX 17 extensions with the organization name and local exchange prefix from Hackfed. It serves JSON, a Yealink XML remote phonebook, and a Poly Trio C60 XML directory. It runs with Podman, has no database, and has no Python dependencies outside the standard library.
 
 ## Configure
 
@@ -17,6 +17,39 @@ Set these required values in `.env`:
 - `FREEPBX_CLIENT_SECRET`: its client secret.
 
 Allow `gql:core:read` in the application's scopes.
+
+### Hackfed organization (optional)
+
+To enable Hackfed, set the organization and exchange IDs in `.env` to match this PBX's
+`general.org_id` and `telephony.org_exchange_id` in hackfedd. For Hacker Embassy,
+use the following settings.
+
+```dotenv
+HACKFED_ORG_ID=xkem
+HACKFED_EXCHANGE_ID=primary
+```
+
+`HACKFED_EXCHANGE_ID` defaults to `primary` when unset or blank. Set it
+explicitly if this PBX uses a different exchange.
+
+If `HACKFED_ORG_ID` is unset or blank, the service skips Hackfed entirely.
+The JSON response contains only `extensions`, `updated_at`, `stale` and
+`timezone`. Both XML phonebooks use short local numbers, including leading
+zeros.
+
+The service reads the public [Hackfed telephony directory](https://directory.hackfed.org/telephony.json)
+once per cache refresh. The URL is fixed in `phonebook/config.py`. The request
+uses verified HTTPS and sends no FreePBX credentials or contact data.
+Redirects must use HTTPS and keep the original host and port.
+The service matches `orgs[].orgId` and then `exchanges[].id` within that
+organization. Only the selected exchange supplies the dialing prefix.
+
+The `/extensions` response reports the current OS time zone in `timezone`.
+Python may return an offset such as `+04` or an abbreviation such as `UTC`.
+In a container, this reflects the container's time zone, which may differ
+from the host's.
+
+### FreePBX API
 
 The service posts form-encoded `grant_type=client_credentials`, `client_id`,
 `client_secret`, and `scope` to the token endpoint on the first extension fetch.
@@ -40,7 +73,7 @@ applies only to the FreePBX client's requests and logs a warning when disabled.
 It does not fix upstream HTTP 500 errors. Recreate the container after changing
 environment variables for the setting to take effect.
 
-The request is fixed: HTTP `POST`, a JSON body containing the query `query { fetchAllExtensions { status message extension { extensionId user { name } } } }`, and the response path `data.fetchAllExtensions.extension`. Method, body, and response path are not configurable; legacy environment overrides are ignored.
+The extension request uses HTTP `POST` with the GraphQL query `query { fetchAllExtensions { status message extension { extensionId user { name } } } }` and the response path `data.fetchAllExtensions.extension`. The service ignores legacy method, body and response path overrides.
 
 The authentication header is hardcoded to `Authorization`; its name is not configurable and legacy header-name overrides are ignored. OAuth tokens are sent with the `Bearer ` prefix automatically. Token endpoint failures return a sanitized error identifying the endpoint without exposing credentials or upstream response bodies. An API HTTP 401 invalidates the cached token for the next fetch; other HTTP errors are not automatically retried.
 
@@ -110,27 +143,57 @@ Stop it with:
 podman-compose down
 ```
 
-Example response:
+Example response for `GET /extensions`
 
 ```json
 {
-  "updated_at": "2026-09-15T12:00:00Z",
+  "org_id": "xkem",
+  "org_name": "Hacker Embassy",
+  "exchange_id": "primary",
+  "prefix": "+7509101",
+  "updated_at": "2026-12-29T17:54:35.126149Z",
   "stale": false,
   "extensions": [
     {"extension": "100", "name": "Alice Smith"},
     {"extension": "101", "name": "Bob Jones"}
-  ]
+  ],
+  "timezone": "+04"
 }
 ```
 
-`GET /extensions` refreshes from FreePBX after `CACHE_TTL_SECONDS`, which defaults to 60 seconds. If a refresh fails after at least one successful request, the last snapshot is returned with `"stale": true`. Before the first successful fetch, an upstream failure returns HTTP 502.
+The cache and JSON response contain one flat `extensions` list with the
+original local numbers. Both XML phonebooks prepend the selected prefix
+to numeric extensions, preserving leading zeros. For example, extension
+`001` with prefix `+7509101` becomes `+7509101001`. The first contact wins
+when multiple entries produce the same dial string. Numbers starting with
+`+`, local codes such as `*123` and SIP URIs stay unchanged.
 
-`GET /health` reports whether a snapshot exists and whether the last refresh failed. It does not call FreePBX.
+If `HACKFED_ORG_ID` is configured but Hackfed is unreachable or returns
+no unique valid match, both XML phonebooks use the original extensions.
+The JSON response includes `org_id` and omits `org_name`, `exchange_id` and
+`prefix`.
+
+### Cache behavior
+
+The JSON and XML endpoints share one snapshot. Concurrent requests wait for
+the same initial fetch. If that fetch fails, all callers waiting for it
+receive HTTP 502, even if a later request has already started a retry.
+
+After `CACHE_TTL_SECONDS` (60 seconds by default), the next request starts
+one background refresh and immediately returns the previous snapshot.
+All three endpoints keep serving that snapshot until the refresh finishes.
+`GET /extensions` reports `"stale": true` during this time and preserves
+the original `updated_at`. A successful refresh replaces the contacts and
+exchange details together.
+
+If FreePBX fails, the snapshot stays stale. The next request after another
+cache interval starts a retry. `GET /health` reports whether a snapshot exists
+and whether the last refresh failed, without waiting for FreePBX or Hackfed.
 
 ## Yealink W52 remote phonebook
 
 `GET /yealink.xml` returns a flat `YealinkIPPhoneDirectory` with one
-`DirectoryEntry` per extension, containing `Name` and `Telephone`. It uses
+`DirectoryEntry` per distinct dial string, containing `Name` and `Telephone`. It uses
 `text/xml; charset=utf-8`, includes an XML declaration, and has no UTF-8 BOM.
 Names are XML-escaped and limited to 99 characters; invalid XML 1.0 characters
 are removed. Dial strings remain strings, preserving leading zeros and SIP URLs.
@@ -163,13 +226,13 @@ this service, so use its manual update or scheduled refresh to see changes.
 
 `GET /poly/000000000000-directory.xml` returns a Poly UC
 Software directory: `directory > item_list > item`. Each item contains `fn`
-(first name), `ln` (remaining name), `ct` (dial string), and `lb` (full-name label).
-Names and labels are limited to 40 UTF-8 bytes without splitting characters;
+(first name), `ln` (remaining name) and `ct` (dial string).
+Name fields are limited to 40 UTF-8 bytes without splitting characters;
 invalid XML characters in names are removed and XML syntax is escaped.
 Empty names fall back to the dial string. Optional speed-dial, ringtone,
 presence, diversion, and line-binding fields are omitted to retain phone defaults.
 
-The first 500 eligible contacts in the existing extension order are included,
+The first 500 eligible contacts in extension order are included,
 within a 4 MiB serialized XML limit. Blank dial strings, those over 128 characters,
 those containing invalid XML characters, and duplicates are skipped (first wins).
 Dial strings are not truncated or repaired; leading zeros and SIP URIs are
@@ -228,8 +291,8 @@ The hosting file is standalone; do not combine it with `compose.yml`.
 
 Configuration is interpolated from the shell environment or Compose's `.env`
 file, with shell values taking precedence. Set `FREEPBX_API_URL`,
-`FREEPBX_CLIENT_ID`, and `FREEPBX_CLIENT_SECRET`; Compose rejects missing or
-empty values. Optional application settings use the defaults described above.
+`FREEPBX_CLIENT_ID`, and `FREEPBX_CLIENT_SECRET`. Set `HACKFED_ORG_ID` to
+publish the local exchange details. `HACKFED_EXCHANGE_ID` defaults to `primary`.
 
 The published port defaults to `127.0.0.1:8080`. Set `BIND_ADDRESS` to a trusted
 network interface (or `0.0.0.0` for all interfaces) and `PORT` to change the host
@@ -246,7 +309,8 @@ Application logic is grouped in the `phonebook` package:
 - `config.py`: environment configuration and validation.
 - `errors.py`: shared configuration and upstream exceptions.
 - `extensions.py`: FreePBX response validation and extension normalization.
-- `freepbx.py`: OAuth tokens and GraphQL HTTP requests.
+- `freepbx.py`: OAuth tokens, GraphQL and User Management requests.
+- `hackfed.py`: public directory lookup and exchange validation.
 - `cache.py`: thread-safe extension snapshots and stale fallback.
 - `renderers.py`: Yealink and Poly XML formats and device limits.
 - `server.py`: HTTP routes, responses, and server construction.
@@ -261,4 +325,4 @@ python -m unittest discover -s tests -v
 
 ## Security
 
-The service only reads FreePBX data. Give its API application the smallest available read-only permissions, keep `.env` out of version control, and expose port 8080 only to trusted networks. Add a reverse proxy with authentication before making the endpoint publicly reachable.
+The service reads FreePBX and the public Hackfed directory. Give its API application the smallest available read-only permissions, keep `.env` out of version control, and expose port 8080 only to trusted networks. Add a reverse proxy with authentication before making the endpoint publicly reachable.
