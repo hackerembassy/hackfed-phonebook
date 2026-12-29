@@ -6,8 +6,9 @@ import math
 import ssl
 import threading
 import time
+from http.client import HTTPException
 from typing import Any
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
@@ -147,7 +148,7 @@ class FreePBXClient:
                 with self._token_lock:
                     self._token_expires_at = 0.0
             raise UpstreamError(f"FreePBX {endpoint} returned HTTP {error.code}") from None
-        except (URLError, OSError):
+        except (OSError, HTTPException):
             raise UpstreamError(f"could not reach FreePBX {endpoint}") from None
-        except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        except (ValueError, RecursionError):
             raise UpstreamError(f"FreePBX {endpoint} returned invalid JSON") from None

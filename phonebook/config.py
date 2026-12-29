@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass, field
+from datetime import datetime
 
 from .errors import ConfigurationError
 
@@ -19,6 +20,12 @@ class Config:
     tls_verify: bool = True
     log_level: str = "INFO"
     phonebook_hide_tag: str = ""
+    hackfed_org_id: str = ""
+    hackfed_exchange_id: str = "primary"
+
+    @property
+    def timezone(self) -> str:
+        return datetime.now().astimezone().tzname() or ""
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -41,6 +48,8 @@ class Config:
             tls_verify=json.loads(os.getenv("FREEPBX_TLS_VERIFY", json.dumps(cls.tls_verify)).strip().lower()),
             log_level=os.getenv("LOG_LEVEL", cls.log_level).upper(),
             phonebook_hide_tag=os.getenv("FREEPBX_PHONEBOOK_HIDE_TAG", cls.phonebook_hide_tag).strip(),
+            hackfed_org_id=os.getenv("HACKFED_ORG_ID", "").strip(),
+            hackfed_exchange_id=os.getenv("HACKFED_EXCHANGE_ID", "").strip() or cls.hackfed_exchange_id,
         )
 
 

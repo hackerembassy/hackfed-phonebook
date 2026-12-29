@@ -20,10 +20,15 @@ def _xml_text(value: str) -> str:
 
 def render_yealink_phonebook(extensions: list[dict[str, str]]) -> bytes:
     root = ET.Element("YealinkIPPhoneDirectory")
+    seen: set[str] = set()
     for extension in extensions:
+        telephone = _xml_text(extension["extension"])
+        if telephone in seen:
+            continue
+        seen.add(telephone)
         entry = ET.SubElement(root, "DirectoryEntry")
         ET.SubElement(entry, "Name").text = _xml_text(extension["name"])[:99]
-        ET.SubElement(entry, "Telephone").text = _xml_text(extension["extension"])
+        ET.SubElement(entry, "Telephone").text = telephone
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 

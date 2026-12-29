@@ -5,8 +5,11 @@ import ssl
 import threading
 import unittest
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs
 from urllib.request import urlopen
@@ -14,14 +17,31 @@ from urllib.request import urlopen
 from phonebook.cache import ExtensionCache
 from phonebook.config import Config
 from phonebook.errors import ConfigurationError, UpstreamError
-from phonebook.extensions import hidden_extensions, normalize_extensions
+from phonebook.extensions import hidden_extensions, normalize_extensions, phone_contacts
 from phonebook.freepbx import FreePBXClient
+from phonebook.hackfed import Exchange, fetch_exchange
 from phonebook.renderers import render_c60_phonebook, render_yealink_phonebook
-from phonebook.server import create_server
+from phonebook.server import create_server, make_handler
+
+
+def wait_for_refresh(cache):
+    with cache._condition:
+        if not cache._condition.wait_for(lambda: not cache._refreshing, timeout=3):
+            raise AssertionError("Cache refresh did not finish")
 
 
 def graphql_payload(records, status=True):
     return {"data": {"fetchAllExtensions": {"status": status, "extension": records}}}
+
+
+def hackfed_payload(name="Hacker Embassy", prefix="+7509101"):
+    return {"orgs": [
+        {"orgId": "other", "name": "Another org", "exchanges": [{"id": "primary", "prefix": "+123"}]},
+        {"orgId": "xkem", "name": name, "exchanges": [
+            {"id": "second", "prefix": "44123"},
+            {"id": "primary", "prefix": prefix},
+        ]},
+    ]}
 
 
 class TLSConfigurationTests(unittest.TestCase):
@@ -50,6 +70,22 @@ class TLSConfigurationTests(unittest.TestCase):
 
     def test_log_level_is_read_and_uppercased(self):
         self.assertEqual(self.config_from_env(LOG_LEVEL="debug").log_level, "DEBUG")
+
+    def test_uses_system_timezone(self):
+        config = self.config_from_env(SITE_TIMEZONE="Europe/Berlin")
+        with patch("phonebook.config.datetime") as clock:
+            clock.now.return_value.astimezone.return_value.tzname.return_value = "+04"
+            self.assertEqual(config.timezone, "+04")
+
+    def test_hackfed_configuration_replaces_site_fields(self):
+        config = self.config_from_env(SITE_NAME="Example", SITE_SLUG="ExampleSite")
+        self.assertEqual(config.hackfed_org_id, "")
+        self.assertEqual(config.hackfed_exchange_id, "primary")
+        self.assertEqual(self.config_from_env(HACKFED_EXCHANGE_ID="   ").hackfed_exchange_id, "primary")
+        self.assertEqual(self.config_from_env(HACKFED_ORG_ID="   ").hackfed_org_id, "")
+        config = self.config_from_env(HACKFED_ORG_ID=" xkem ", HACKFED_EXCHANGE_ID=" second ")
+        self.assertEqual(config.hackfed_org_id, "xkem")
+        self.assertEqual(config.hackfed_exchange_id, "second")
 
     def test_hide_tag_is_opt_in_and_trimmed(self):
         self.assertEqual(self.config_from_env().phonebook_hide_tag, "")
@@ -195,6 +231,24 @@ class OAuthTests(unittest.TestCase):
             with self.assertRaisesRegex(UpstreamError, "token endpoint returned invalid JSON"):
                 client.fetch_extensions()
 
+    def test_truncated_response_marks_cache_degraded_and_delays_retry(self):
+        client = FreePBXClient(self.config)
+        cache = ExtensionCache(client.fetch_extensions, ttl_seconds=60)
+        truncated = self.response({})
+        truncated.__enter__.return_value.read.side_effect = IncompleteRead(b"private", 10)
+        with patch.object(client._opener, "open", side_effect=[
+            self.response(self.token()), self.response(graphql_payload([{"extensionId": "101"}])), truncated,
+        ]) as requests:
+            first = cache.get()
+            cache._expires_at = 0
+            with self.assertLogs("phonebook", level="WARNING"):
+                cache.get()
+                wait_for_refresh(cache)
+            self.assertEqual(cache.status()["status"], "degraded")
+            self.assertEqual(cache.status()["last_error"], "could not reach FreePBX API")
+            self.assertEqual(cache.get(), {**first, "stale": True})
+            self.assertEqual(requests.call_count, 3)
+
     def test_unauthorized_api_invalidates_token(self):
         client = FreePBXClient(self.config)
         with patch.object(client._opener, "open") as open_url:
@@ -296,9 +350,168 @@ class VisibilityTests(unittest.TestCase):
             first = cache.get()
             cache._expires_at = 0
             stale = cache.get()
+            wait_for_refresh(cache)
+            self.assertTrue(cache.get()["stale"])
         self.assertEqual(first["extensions"], [{"extension": "102", "name": "102"}])
         self.assertTrue(stale["stale"])
         self.assertEqual(stale["extensions"], first["extensions"])
+
+
+class HackfedTests(unittest.TestCase):
+    response = OAuthTests.response
+    token = OAuthTests.token
+
+    def setUp(self):
+        self.config = Config(
+            api_url="https://pbx.example.test/admin/api/api/gql",
+            client_id="test-client", client_secret="test-secret", tls_verify=False,
+            host="127.0.0.1", port=0, hackfed_org_id="xkem", request_timeout_seconds=7,
+        )
+
+    def test_public_request_is_independent_of_freepbx_credentials_and_tls(self):
+        with patch("phonebook.hackfed._opener.open", return_value=self.response(hackfed_payload())) as get:
+            self.assertEqual(fetch_exchange(self.config), Exchange("Hacker Embassy", "primary", "+7509101"))
+        request = get.call_args.args[0]
+        self.assertEqual(request.full_url, "https://directory.hackfed.org/telephony.json")
+        self.assertEqual(request.get_method(), "GET")
+        self.assertIsNone(request.data)
+        self.assertIsNone(request.get_header("Authorization"))
+        self.assertEqual(request.get_header("User-agent"), "hackfed-phonebook")
+        self.assertEqual(get.call_args.kwargs, {"timeout": 7})
+
+    def test_directory_requires_https_before_sending_request(self):
+        with patch("phonebook.hackfed.HACKFED_URL", "http://directory.hackfed.org/telephony.json"), patch(
+            "phonebook.hackfed._opener.open",
+        ) as get:
+            with self.assertRaisesRegex(UpstreamError, "requires HTTPS"):
+                fetch_exchange(self.config)
+            get.assert_not_called()
+
+    def test_directory_only_follows_same_origin_https_redirects(self):
+        for target in ("http://directory.hackfed.org/new", "https://other.example.test/new"):
+            redirect = MagicMock(code=302, msg="Found")
+            redirect.info.return_value = {"location": target}
+            with self.subTest(target=target), patch(
+                "urllib.request.AbstractHTTPHandler.do_open", side_effect=[redirect],
+            ) as send:
+                with self.assertRaisesRegex(UpstreamError, "HTTP 302"):
+                    fetch_exchange(self.config)
+                send.assert_called_once()
+
+        redirect = MagicMock(code=302, msg="Found")
+        redirect.info.return_value = {"location": "/new"}
+        directory = self.response(hackfed_payload())
+        directory.code = 200
+        with patch("urllib.request.AbstractHTTPHandler.do_open", side_effect=[redirect, directory]) as send:
+            self.assertEqual(fetch_exchange(self.config).prefix, "+7509101")
+            self.assertEqual(send.call_args.args[1].full_url, "https://directory.hackfed.org/new")
+
+    def test_default_exchange_does_not_select_a_different_exchange(self):
+        directory = hackfed_payload()
+        directory["orgs"][1]["exchanges"].pop()
+        with patch("phonebook.hackfed._opener.open", return_value=self.response(directory)):
+            with self.assertRaises(UpstreamError):
+                fetch_exchange(self.config)
+
+    def test_missing_or_ambiguous_exchange_keeps_local_numbers(self):
+        client = MagicMock()
+        client.fetch_extensions.return_value = [{"extension": "001", "name": "Alice"}]
+        for exchange_id in ("", "unknown"):
+            config = replace(self.config, hackfed_exchange_id=exchange_id)
+            with self.subTest(exchange_id=exchange_id), self.assertLogs("phonebook", level="WARNING"), patch(
+                "phonebook.hackfed._opener.open", return_value=self.response(hackfed_payload()),
+            ):
+                payload = self.read_extensions(config, client)
+                self.assertNotIn("exchange_id", payload)
+                self.assertNotIn("prefix", payload)
+                self.assertEqual(payload["extensions"], client.fetch_extensions.return_value)
+
+    def test_rejects_missing_ambiguous_or_invalid_data(self):
+        duplicate_org = hackfed_payload()
+        duplicate_org["orgs"].append(duplicate_org["orgs"][1])
+        duplicate_exchange = hackfed_payload()
+        duplicate_exchange["orgs"][1]["exchanges"].append({"id": "primary", "prefix": "+1415"})
+        for payload in (
+            None, {}, {"orgs": [None]},
+            *({"orgs": [{"orgId": "xkem", "name": "Example", "exchanges": records}]}
+              for records in (None, [], [None], [{"id": " ", "prefix": "+7"}], [{"prefix": "+7"}])),
+            {"orgs": hackfed_payload()["orgs"][:1]}, duplicate_org, duplicate_exchange,
+            hackfed_payload(name="  "), hackfed_payload(prefix=None), hackfed_payload(prefix=123),
+            hackfed_payload(prefix="+1*"), hackfed_payload(prefix="++123"), hackfed_payload(prefix="012"),
+        ):
+            with self.subTest(payload=payload), patch("phonebook.hackfed._opener.open", return_value=self.response(payload)):
+                with self.assertRaises(UpstreamError):
+                    fetch_exchange(self.config)
+
+    def test_request_failures_are_sanitized(self):
+        for error in (HTTPError("url", 503, "private", {}, io.BytesIO(b"private")), URLError("private"),
+                      TimeoutError("private")):
+            with self.subTest(error=error), patch("phonebook.hackfed._opener.open", side_effect=error):
+                with self.assertRaises(UpstreamError) as caught:
+                    fetch_exchange(self.config)
+                self.assertNotIn("private", str(caught.exception))
+        response = self.response({})
+        response.__enter__.return_value.read.return_value = b"not JSON"
+        with patch("phonebook.hackfed._opener.open", return_value=response):
+            with self.assertRaisesRegex(UpstreamError, "invalid JSON"):
+                fetch_exchange(self.config)
+
+    def read_extensions(self, config, client):
+        with create_server(config, client) as service:
+            thread = threading.Thread(target=service.handle_request)
+            thread.start()
+            with urlopen(f"http://127.0.0.1:{service.server_port}/extensions") as response:
+                payload = json.load(response)
+            thread.join()
+            return payload
+
+    def test_only_visible_extensions_are_listed_for_the_selected_exchange(self):
+        config = replace(self.config, tls_verify=True, phonebook_hide_tag="[hidden]", hackfed_exchange_id="second")
+        client = FreePBXClient(config)
+        records = graphql_payload([{"extensionId": "001"}, {"extensionId": "102"}])
+        with patch.object(client._opener, "open", side_effect=[
+            self.response(self.token()), self.response(records),
+            self.response({"102": {"description": "[hidden]"}}),
+        ]) as pbx, patch("phonebook.hackfed._opener.open", return_value=self.response(hackfed_payload())):
+            payload = self.read_extensions(config, client)
+        self.assertEqual(pbx.call_count, 3)
+        visible = [{"extension": "001", "name": "001"}]
+        self.assertEqual(payload["exchange_id"], "second")
+        self.assertEqual(payload["prefix"], "+44123")
+        self.assertEqual(payload["extensions"], visible)
+        self.assertNotIn("exchanges", payload)
+
+    def test_blank_org_id_keeps_json_and_phone_directories_local(self):
+        client = MagicMock()
+        client.fetch_extensions.return_value = [{"extension": "001", "name": "Alice"}]
+        config = replace(self.config, hackfed_org_id="")
+        with patch("phonebook.hackfed._opener.open") as get, create_server(config, client) as service:
+            thread = threading.Thread(target=service.serve_forever)
+            thread.start()
+            try:
+                base_url = f"http://127.0.0.1:{service.server_port}"
+                with urlopen(base_url + "/extensions") as response:
+                    payload = json.load(response)
+                self.assertEqual(set(payload), {"extensions", "updated_at", "stale", "timezone"})
+                self.assertEqual(payload["extensions"], client.fetch_extensions.return_value)
+                for path, selector in (("/yealink.xml", "DirectoryEntry/Telephone"),
+                                       ("/poly/000000000000-directory.xml", "item_list/item/ct")):
+                    with urlopen(base_url + path) as response:
+                        self.assertEqual([n.text for n in ET.fromstring(response.read()).findall(selector)], ["001"])
+            finally:
+                service.shutdown()
+                thread.join()
+        get.assert_not_called()
+
+    def test_flat_extensions_include_local_dial_strings_and_allow_empty_directory(self):
+        client = MagicMock()
+        for contacts in ([], [{"extension": "001"}, {"extension": "*123"}, {"extension": "local"}]):
+            client.fetch_extensions.return_value = contacts
+            with patch("phonebook.hackfed._opener.open", return_value=self.response(hackfed_payload())):
+                payload = self.read_extensions(self.config, client)
+            self.assertEqual(payload["extensions"], contacts)
+            self.assertNotIn("exchanges", payload)
+            self.assertEqual(payload["prefix"], "+7509101")
 
 
 class NormalizeExtensionsTests(unittest.TestCase):
@@ -341,10 +554,39 @@ class NormalizeExtensionsTests(unittest.TestCase):
             graphql_payload(None),
             graphql_payload({"items": []}),
             graphql_payload([None]),
+            graphql_payload([{"extensionId": "²"}]),
             {"data": None},
         ):
             with self.subTest(payload=payload), self.assertRaises(UpstreamError):
                 normalize_extensions(payload)
+
+
+class PhoneContactTests(unittest.TestCase):
+    def test_prefixes_only_local_numbers(self):
+        contacts = [
+            {"extension": "001", "name": "Alice"}, {"extension": "*12", "name": "Local"},
+            {"extension": "+44123", "name": "Office"}, {"extension": "sip:desk@example.org", "name": "Desk"},
+        ]
+        self.assertEqual(phone_contacts(contacts, "+44"), [
+            {"extension": "+44001", "name": "Alice"}, {"extension": "*12", "name": "Local"},
+            {"extension": "+44123", "name": "Office"}, {"extension": "sip:desk@example.org", "name": "Desk"},
+        ])
+        self.assertEqual(phone_contacts(contacts, None), contacts)
+        self.assertEqual(phone_contacts([], "+44"), [])
+
+    def test_renderers_keep_first_contact_for_each_final_dial_string(self):
+        contacts = phone_contacts([
+            {"extension": "001", "name": "Alice"},
+            {"extension": "+44\x00001", "name": "Invalid"},
+            {"extension": "+44001", "name": "Duplicate"},
+            {"extension": "002", "name": "Bob"},
+        ], "+44")
+        yealink = ET.fromstring(render_yealink_phonebook(contacts))
+        with self.assertLogs("phonebook", level="WARNING"):
+            poly = ET.fromstring(render_c60_phonebook(contacts))
+        expected = [("Alice", "+44001"), ("Bob", "+44002")]
+        self.assertEqual([(e.findtext("Name"), e.findtext("Telephone")) for e in yealink], expected)
+        self.assertEqual([(e.findtext("fn"), e.findtext("ct")) for e in poly.findall("item_list/item")], expected)
 
 
 class YealinkPhonebookTests(unittest.TestCase):
@@ -400,9 +642,8 @@ class C60PhonebookTests(unittest.TestCase):
         self.assertEqual(len(entries), 2)
         for entry, record in zip(entries, records):
             self.assertEqual(entry.tag, "item")
-            self.assertEqual([child.tag for child in entry], ["fn", "ln", "ct", "lb"])
+            self.assertEqual([child.tag for child in entry], ["fn", "ln", "ct"])
             self.assertEqual(entry.findtext("ct"), record["extension"])
-            self.assertEqual(entry.findtext("lb"), record["name"])
         self.assertEqual(entries[0].findtext("fn"), "Álice")
         self.assertEqual(entries[0].findtext("ln"), '& <Team> "Support"')
         self.assertEqual(entries[1].findtext("ln"), "")
@@ -419,8 +660,7 @@ class C60PhonebookTests(unittest.TestCase):
         entry = ET.fromstring(body).find("item_list/item")
         self.assertEqual(entry.findtext("fn"), "A" + "é" * 19)
         self.assertEqual(entry.findtext("ln"), "😀" * 10)
-        self.assertEqual(entry.findtext("lb"), "A" + "é" * 19)
-        for tag in ("fn", "ln", "lb"):
+        for tag in ("fn", "ln"):
             self.assertLessEqual(len(entry.findtext(tag).encode("utf-8")), 40)
 
     def test_blank_name_falls_back_to_contact(self):
@@ -428,7 +668,6 @@ class C60PhonebookTests(unittest.TestCase):
             {"name": " \x00 ", "extension": "00102"},
         ])).find("item_list/item")
         self.assertEqual(entry.findtext("fn"), "00102")
-        self.assertEqual(entry.findtext("lb"), "00102")
 
     def test_invalid_and_duplicate_contacts_are_skipped_without_repair(self):
         records = [
@@ -467,34 +706,138 @@ class C60PhonebookTests(unittest.TestCase):
 
 
 class ExtensionCacheTests(unittest.TestCase):
-    def test_serves_last_snapshot_when_refresh_fails(self):
-        calls = 0
+    def test_snapshot_stores_one_flat_extension_list(self):
+        contacts = [{"extension": "001", "name": "Alice"}]
+        metadata = {"org_id": "xkem", "exchange_id": "second", "prefix": "+44123"}
+        cache = ExtensionCache(lambda: contacts, 60, lambda: metadata)
+        snapshot = cache.get()
+        self.assertNotIn("exchanges", snapshot)
+        self.assertEqual(snapshot["extensions"], contacts)
+        self.assertEqual(snapshot["exchange_id"], "second")
+        self.assertEqual(snapshot["prefix"], "+44123")
+        self.assertEqual(cache.get(), snapshot)
+
+    def test_initial_requests_share_one_fetch_without_blocking_health(self):
+        started = threading.Event()
+        release = threading.Event()
 
         def fetch():
-            nonlocal calls
-            calls += 1
-            if calls == 1:
-                return [{"extension": "100", "name": "Alice"}]
-            raise UpstreamError("temporary failure")
+            started.set()
+            self.assertTrue(release.wait(5))
+            return []
 
+        cache = ExtensionCache(MagicMock(side_effect=fetch), ttl_seconds=60)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            first = pool.submit(cache.get)
+            try:
+                self.assertTrue(started.wait(2))
+                second = pool.submit(cache.get)
+                status = pool.submit(cache.status).result(timeout=2)
+                self.assertFalse(status["has_snapshot"])
+                self.assertFalse(second.done())
+            finally:
+                release.set()
+            self.assertEqual(first.result(), second.result())
+        cache.fetch.assert_called_once()
+        self.assertEqual(cache.get()["extensions"], [])
+
+    def test_initial_waiter_keeps_failure_even_if_retry_finishes_first(self):
+        started = threading.Event()
+        waiting = threading.Event()
+
+        def first_fetch():
+            started.set()
+            self.assertTrue(waiting.wait(3))
+            raise UpstreamError("initial failure")
+
+        cache = ExtensionCache(first_fetch, ttl_seconds=60)
+        wait = cache._condition.wait
+
+        def wait_with_retry(timeout=None):
+            waiting.set()
+            self.assertTrue(wait(timeout=3))
+            # Simulate a retry winning the lock before this caller wakes up.
+            cache.fetch = MagicMock(return_value=[])
+            cache.get()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            first = pool.submit(cache.get)
+            self.assertTrue(started.wait(2))
+            with patch.object(cache._condition, "wait", side_effect=wait_with_retry):
+                with self.assertRaisesRegex(UpstreamError, "initial failure"):
+                    cache.get()
+            with self.assertRaisesRegex(UpstreamError, "initial failure"):
+                first.result(timeout=2)
+        self.assertEqual(cache.get()["extensions"], [])
+        cache.fetch.assert_called_once()
+
+    def test_unexpected_initial_metadata_error_is_sanitized_and_allows_retry(self):
+        metadata = MagicMock(side_effect=[RuntimeError("private"), {"prefix": "+44"}])
+        cache = ExtensionCache(lambda: [], 60, metadata)
+        with self.assertLogs("phonebook", level="ERROR"), self.assertRaises(UpstreamError) as caught:
+            cache.get()
+        self.assertNotIn("private", str(caught.exception))
+        self.assertFalse(cache.status()["has_snapshot"])
+        self.assertEqual(cache.status()["status"], "degraded")
+        self.assertEqual(cache.get()["prefix"], "+44")
+
+    def test_unexpected_refresh_error_is_sanitized_and_delays_retry(self):
+        fetch = MagicMock(side_effect=[[{"extension": "100", "name": "Alice"}], ValueError("private"), []])
+        cache = ExtensionCache(fetch, ttl_seconds=60)
+        with patch("phonebook.cache.time.monotonic", return_value=0) as clock:
+            first = cache.get()
+            clock.return_value = 60
+            with self.assertLogs("phonebook", level="WARNING") as logs:
+                cache.get()
+                wait_for_refresh(cache)
+            self.assertEqual(cache.status()["status"], "degraded")
+            self.assertNotIn("private", cache.status()["last_error"])
+            self.assertNotIn("private", " ".join(logs.output))
+            clock.return_value = 119
+            self.assertEqual(cache.get(), {**first, "stale": True})
+            wait_for_refresh(cache)
+            self.assertEqual(fetch.call_count, 2)
+            clock.return_value = 120
+            cache.get()
+            wait_for_refresh(cache)
+            self.assertEqual(fetch.call_count, 3)
+            self.assertEqual(cache.status()["status"], "ok")
+            self.assertEqual(cache.get()["extensions"], [])
+
+    def test_failed_refresh_stays_stale_until_successful_retry(self):
+        fetch = MagicMock(side_effect=[
+            [{"extension": "100", "name": "Alice"}], UpstreamError("temporary failure"), [],
+        ])
         cache = ExtensionCache(fetch, ttl_seconds=60)
         first = cache.get()
         cache._expires_at = 0
         stale = cache.get()
-
-        self.assertFalse(first["stale"])
-        self.assertTrue(stale["stale"])
-        self.assertEqual(stale["extensions"], first["extensions"])
+        wait_for_refresh(cache)
+        self.assertEqual(stale, {**first, "stale": True})
+        self.assertEqual(cache.get(), stale)
+        self.assertEqual(fetch.call_count, 2)
         self.assertEqual(cache.status()["status"], "degraded")
+        cache._expires_at = 0
+        self.assertEqual(cache.get(), stale)
+        wait_for_refresh(cache)
+        recovered = cache.get()
+        self.assertFalse(recovered["stale"])
+        self.assertEqual(recovered["extensions"], [])
+        self.assertEqual(cache.status()["status"], "ok")
+        self.assertEqual(fetch.call_count, 3)
 
 
 class ApiIntegrationTests(unittest.TestCase):
+    response = OAuthTests.response
+
     def setUp(self):
         self.received_api_key = None
         self.received_authorization = None
         self.received_body = None
         self.received_content_type = None
         self.token_requests = []
+        self.hackfed = self.enterContext(patch("phonebook.hackfed._opener.open", return_value=self.response(hackfed_payload())))
+        self.records = [{"extensionId": "101", "user": {"name": "Bob"}}]
         self.redirect_token = False
         test_case = self
 
@@ -521,12 +864,9 @@ class ApiIntegrationTests(unittest.TestCase):
                 test_case.received_api_key = self.headers.get("X-API-Key")
                 test_case.received_authorization = self.headers.get("Authorization")
                 test_case.received_content_type = self.headers.get("Content-Type")
-                test_case.received_body = json.loads(
-                    self.rfile.read(int(self.headers["Content-Length"]))
-                )
-                body = json.dumps(
-                    graphql_payload([{"extensionId": "101", "user": {"name": "Bob"}}])
-                ).encode()
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                test_case.received_body = request
+                body = json.dumps(graphql_payload(test_case.records)).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -549,17 +889,20 @@ class ApiIntegrationTests(unittest.TestCase):
             "FREEPBX_API_METHOD": "DELETE",
             "FREEPBX_API_BODY": "not JSON",
             "FREEPBX_EXTENSIONS_PATH": "result.phones",
+            "HACKFED_ORG_ID": " xkem ",
             "HOST": "127.0.0.1",
         }, clear=True):
             config = Config.from_env()
-        for field in ("api_key", "api_method", "api_body", "extensions_path", "api_key_header"):
+        for field in ("api_key", "api_method", "api_body", "extensions_path", "api_key_header", "prefix"):
             self.assertFalse(hasattr(config, field))
         # A zero port selects an ephemeral port for the test server.
         config = Config(**{**vars(config), "port": 0})
         client = FreePBXClient(config)
         self.fetch_extensions = MagicMock(wraps=client.fetch_extensions)
         client.fetch_extensions = self.fetch_extensions
-        self.service = create_server(config, client)
+        with patch("phonebook.server.make_handler", wraps=make_handler) as handler:
+            self.service = create_server(config, client)
+        self.cache = handler.call_args.args[0]
         self.service_thread = threading.Thread(target=self.service.serve_forever)
         self.service_thread.start()
 
@@ -593,6 +936,148 @@ class ApiIntegrationTests(unittest.TestCase):
         self.assertFalse(payload["stale"])
         self.assertIsNotNone(payload["updated_at"])
 
+    def test_extensions_preserves_metadata_on_stale_snapshots(self):
+        url = f"http://127.0.0.1:{self.service.server_port}/extensions"
+        extensions = [{"extension": "001", "name": "Alice"}]
+        with patch.object(self.fetch_extensions, "side_effect", [
+            extensions, UpstreamError("temporary failure"),
+        ]), patch.object(
+            Config, "timezone", new_callable=PropertyMock, return_value="+04"
+        ) as timezone:
+            with urlopen(url) as response:
+                fresh = json.load(response)
+            self.cache._expires_at = 0
+            with urlopen(url) as response:
+                stale = json.load(response)
+            wait_for_refresh(self.cache)
+
+        self.assertTrue(fresh["updated_at"].endswith("Z"))
+        self.assertEqual(fresh, {
+            "org_name": "Hacker Embassy",
+            "org_id": "xkem",
+            "timezone": "+04",
+            "updated_at": fresh["updated_at"],
+            "stale": False,
+            "exchange_id": "primary",
+            "prefix": "+7509101",
+            "extensions": extensions,
+        })
+        self.assertEqual(stale, {**fresh, "stale": True})
+        timezone.assert_called_once_with()
+        self.hackfed.assert_called_once()
+
+    def test_slow_refresh_serves_previous_directory_and_health(self):
+        base_url = f"http://127.0.0.1:{self.service.server_port}"
+        with urlopen(base_url + "/extensions") as response:
+            first = json.load(response)
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_directory(*args, **kwargs):
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError
+            return self.response(hackfed_payload(prefix="+44"))
+
+        self.records = [{"extensionId": "002", "user": {"name": "Alice"}}]
+        self.hackfed.side_effect = slow_directory
+        self.cache._expires_at = 0
+        try:
+            with urlopen(base_url + "/extensions", timeout=2) as response:
+                self.assertEqual(json.load(response), {**first, "stale": True})
+            self.assertTrue(started.wait(2))
+            with urlopen(base_url + "/health", timeout=2) as response:
+                self.assertTrue(json.load(response)["has_snapshot"])
+            for path, selector in (("/yealink.xml", "DirectoryEntry/Telephone"),
+                                   ("/poly/000000000000-directory.xml", "item_list/item/ct")):
+                with urlopen(base_url + path, timeout=2) as response:
+                    self.assertEqual(ET.fromstring(response.read()).findtext(selector), "+7509101101")
+            with urlopen(base_url + "/extensions", timeout=2) as response:
+                self.assertEqual(json.load(response), {**first, "stale": True})
+        finally:
+            release.set()
+            wait_for_refresh(self.cache)
+        with urlopen(base_url + "/extensions") as response:
+            refreshed = json.load(response)
+        self.assertFalse(refreshed["stale"])
+        self.assertEqual(refreshed["prefix"], "+44")
+        self.assertEqual(refreshed["extensions"], [{"extension": "002", "name": "Alice"}])
+        self.assertEqual(self.fetch_extensions.call_count, 2)
+        self.assertEqual(self.hackfed.call_count, 2)
+
+    @patch.object(Config, "timezone", new_callable=PropertyMock, side_effect=["+04", "+05"])
+    def test_hackfed_failure_falls_back_to_local_contacts_and_retries_on_refresh(self, timezone):
+        self.hackfed.side_effect = [URLError("unreachable"), self.response(hackfed_payload())]
+        url = f"http://127.0.0.1:{self.service.server_port}/extensions"
+        with self.assertLogs("phonebook", level="WARNING"), urlopen(url) as response:
+            local = json.load(response)
+        with urlopen(url) as response:
+            self.assertEqual(json.load(response), local)
+        self.cache._expires_at = 0
+        with urlopen(url) as response:
+            self.assertEqual(json.load(response), {**local, "stale": True})
+        wait_for_refresh(self.cache)
+        with urlopen(url) as response:
+            refreshed = json.load(response)
+        self.assertFalse(refreshed["stale"])
+        self.assertEqual(local["org_id"], "xkem")
+        self.assertEqual(local["timezone"], "+04")
+        self.assertEqual(refreshed["timezone"], "+05")
+        self.assertNotIn("org_name", local)
+        self.assertNotIn("exchange_id", local)
+        self.assertNotIn("prefix", local)
+        self.assertEqual(local["extensions"], [{"extension": "101", "name": "Bob"}])
+        self.assertEqual(refreshed["org_name"], "Hacker Embassy")
+        self.assertEqual(refreshed["exchange_id"], "primary")
+        self.assertEqual(refreshed["prefix"], "+7509101")
+        self.assertEqual(self.hackfed.call_count, 2)
+
+    def test_invalid_hackfed_response_removes_previous_prefix(self):
+        self.records = [{"extensionId": "001", "user": {"name": "Alice"}}]
+        self.hackfed.side_effect = [self.response(hackfed_payload()), self.response(hackfed_payload(prefix=None))]
+        base_url = f"http://127.0.0.1:{self.service.server_port}"
+        with urlopen(base_url + "/extensions") as response:
+            first = json.load(response)
+        self.assertEqual(first["prefix"], "+7509101")
+        self.cache._expires_at = 0
+        with self.assertLogs("phonebook", level="WARNING"):
+            with urlopen(base_url + "/extensions") as response:
+                self.assertEqual(json.load(response), {**first, "stale": True})
+            wait_for_refresh(self.cache)
+        with urlopen(base_url + "/extensions") as response:
+            local = json.load(response)
+        self.assertFalse(local["stale"])
+        self.assertNotIn("exchange_id", local)
+        self.assertNotIn("prefix", local)
+        self.assertEqual(local["extensions"], [{"extension": "001", "name": "Alice"}])
+        for path, selector in (("/yealink.xml", "DirectoryEntry/Telephone"),
+                               ("/poly/000000000000-directory.xml", "item_list/item/ct")):
+            with urlopen(base_url + path) as response:
+                self.assertEqual([n.text for n in ET.fromstring(response.read()).findall(selector)], ["001"])
+
+    def test_hackfed_metadata_and_flat_xml_share_cache(self):
+        self.records = [
+            {"extensionId": "102", "user": {"name": "Bob"}},
+            {"extensionId": "001", "user": {"name": "Alice"}},
+        ]
+        base_url = f"http://127.0.0.1:{self.service.server_port}"
+        with urlopen(base_url + "/extensions") as response:
+            payload = json.load(response)
+        self.assertEqual(payload["org_name"], "Hacker Embassy")
+        contacts = [{"extension": "001", "name": "Alice"}, {"extension": "102", "name": "Bob"}]
+        self.assertEqual(payload["extensions"], contacts)
+        self.assertEqual(payload["exchange_id"], "primary")
+        self.assertNotIn("exchanges", payload)
+        for path, selector in (("/yealink.xml", "DirectoryEntry/Telephone"),
+                               ("/poly/000000000000-directory.xml", "item_list/item/ct")):
+            with urlopen(base_url + path) as response:
+                numbers = ET.fromstring(response.read()).findall(selector)
+            self.assertEqual([number.text for number in numbers], ["+7509101001", "+7509101102"])
+        with urlopen(base_url + "/extensions") as response:
+            self.assertEqual(json.load(response), payload)
+        self.hackfed.assert_called_once()
+        self.fetch_extensions.assert_called_once()
+
     def test_xml_endpoint_shares_json_cache(self):
         base_url = f"http://127.0.0.1:{self.service.server_port}"
         with urlopen(base_url + "/extensions") as response:
@@ -604,20 +1089,23 @@ class ApiIntegrationTests(unittest.TestCase):
             self.assertEqual(int(response.headers["Content-Length"]), len(body))
         entry = ET.fromstring(body)[0]
         self.assertEqual(entry.findtext("Name"), snapshot["extensions"][0]["name"])
-        self.assertEqual(entry.findtext("Telephone"), "101")
+        self.assertEqual(entry.findtext("Telephone"), "+7509101101")
         self.assertEqual(len(self.token_requests), 1)
         self.assertEqual(self.fetch_extensions.call_count, 1)
 
     def test_xml_endpoint_serves_stale_contacts_on_failure(self):
         with patch.object(self.fetch_extensions, "side_effect", [
             [{"extension": "101", "name": "Bob"}], UpstreamError("temporary failure"),
-        ]), patch("phonebook.cache.time.monotonic", side_effect=[0, 61]):
+        ]):
             url = f"http://127.0.0.1:{self.service.server_port}/yealink.xml"
             with urlopen(url) as response:
                 first = response.read()
+            self.cache._expires_at = 0
             with urlopen(url) as response:
                 self.assertEqual(response.status, 200)
                 self.assertEqual(response.read(), first)
+            wait_for_refresh(self.cache)
+            self.assertEqual(self.cache.status()["status"], "degraded")
             self.assertEqual(self.fetch_extensions.call_count, 2)
 
     def test_c60_endpoint_shares_cache_with_json_and_yealink(self):
@@ -630,8 +1118,8 @@ class ApiIntegrationTests(unittest.TestCase):
             self.assertEqual(response.headers["Content-Type"], "text/xml; charset=utf-8")
             self.assertEqual(int(response.headers["Content-Length"]), len(body))
             entry = ET.fromstring(body).find("item_list/item")
-            self.assertEqual(entry.findtext("lb"), snapshot["extensions"][0]["name"])
-            self.assertEqual(entry.findtext("ct"), "101")
+            self.assertEqual(entry.findtext("fn"), snapshot["extensions"][0]["name"])
+            self.assertEqual(entry.findtext("ct"), "+7509101101")
         with urlopen(base_url + "/yealink.xml") as response:
             self.assertEqual(response.status, 200)
         self.assertEqual(self.fetch_extensions.call_count, 1)
@@ -641,12 +1129,15 @@ class ApiIntegrationTests(unittest.TestCase):
         base_url = f"http://127.0.0.1:{self.service.server_port}"
         with patch.object(self.fetch_extensions, "side_effect", [
             [{"extension": "101", "name": "Bob"}], UpstreamError("temporary failure"),
-        ]), patch("phonebook.cache.time.monotonic", side_effect=[0, 61]):
+        ]):
             with urlopen(base_url + "/poly/000000000000-directory.xml") as response:
                 first = response.read()
+            self.cache._expires_at = 0
             with urlopen(base_url + "/poly/000000000000-directory.xml") as response:
                 self.assertEqual(response.status, 200)
                 self.assertEqual(response.read(), first)
+            wait_for_refresh(self.cache)
+            self.assertEqual(self.cache.status()["status"], "degraded")
             self.assertEqual(self.fetch_extensions.call_count, 2)
 
     def test_c60_endpoint_initial_failure(self):
@@ -719,6 +1210,7 @@ class ApiIntegrationTests(unittest.TestCase):
         self.assertEqual(response.status, 200)
         self.assertEqual(payload["status"], "ok")
         self.assertFalse(payload["has_snapshot"])
+        self.hackfed.assert_not_called()
         self.assertIsNone(self.received_authorization)
         self.assertIsNone(self.received_api_key)
 
