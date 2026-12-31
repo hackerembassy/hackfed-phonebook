@@ -781,6 +781,56 @@ class ExtensionCacheTests(unittest.TestCase):
         self.assertEqual(cache.status()["status"], "degraded")
         self.assertEqual(cache.get()["prefix"], "+44")
 
+    def test_first_request_after_long_idle_returns_refreshed_directory(self):
+        fetch = MagicMock(side_effect=[[], [{"extension": "100", "name": "Alice"}]])
+        metadata = MagicMock(side_effect=[{"prefix": "+44"}, {"prefix": "+33"}])
+        cache = ExtensionCache(fetch, 60, metadata)
+        with patch("phonebook.cache.time.monotonic", return_value=0) as clock:
+            cache.get()
+            clock.return_value = 661
+            refreshed = cache.get()
+            self.assertFalse(refreshed["stale"])
+            self.assertEqual(refreshed["extensions"], [{"extension": "100", "name": "Alice"}])
+            self.assertEqual(refreshed["prefix"], "+33")
+
+    def test_request_waits_for_running_refresh_only_after_ten_minutes_stale(self):
+        fetch = MagicMock(side_effect=[[{"extension": "100", "name": "Alice"}], []])
+        cache = ExtensionCache(fetch, ttl_seconds=60)
+        with patch("phonebook.cache.time.monotonic", return_value=0) as clock:
+            first = cache.get()
+            # Keep the background refresh from publishing until the second request waits.
+            with cache._condition:
+                clock.return_value = 660
+                self.assertEqual(cache.get(), {**first, "stale": True})
+                clock.return_value = 661
+                refreshed = cache.get()
+            self.assertFalse(refreshed["stale"])
+            self.assertEqual(refreshed["extensions"], [])
+            self.assertEqual(fetch.call_count, 2)
+
+    def test_failed_refresh_delays_retry_without_resetting_stale_age(self):
+        fetch = MagicMock(side_effect=[
+            [{"extension": "100", "name": "Alice"}], UpstreamError("temporary failure"), [],
+        ])
+        cache = ExtensionCache(fetch, ttl_seconds=60)
+        with patch("phonebook.cache.time.monotonic", return_value=0) as clock:
+            first = cache.get()
+            with self.assertLogs("phonebook", level="WARNING"), cache._condition:
+                clock.return_value = 660
+                cache.get()
+                clock.return_value = 661
+                stale = cache.get()
+            self.assertEqual(stale, {**first, "stale": True})
+            self.assertEqual(cache.status()["status"], "degraded")
+            clock.return_value = 720
+            self.assertEqual(cache.get(), stale)
+            self.assertEqual(fetch.call_count, 2)
+            clock.return_value = 721
+            refreshed = cache.get()
+            self.assertFalse(refreshed["stale"])
+            self.assertEqual(refreshed["extensions"], [])
+            self.assertEqual(cache.status()["status"], "ok")
+
     def test_unexpected_refresh_error_is_sanitized_and_delays_retry(self):
         fetch = MagicMock(side_effect=[[{"extension": "100", "name": "Alice"}], ValueError("private"), []])
         cache = ExtensionCache(fetch, ttl_seconds=60)

@@ -11,10 +11,12 @@ from .errors import ConfigurationError, UpstreamError
 
 
 LOGGER = logging.getLogger("phonebook")
+BACKGROUND_REFRESH_WINDOW_SECONDS = 10 * 60
 
 
 @dataclass
 class _Refresh:
+    snapshot: dict[str, Any] | None = None
     error: str | None = None
 
 
@@ -32,27 +34,30 @@ class ExtensionCache:
         self._extensions: list[dict[str, str]] | None = None
         self._updated_at: str | None = None
         self._expires_at = 0.0
+        self._sync_after = 0.0
         self._last_error: str | None = None
 
     def get(self) -> dict[str, Any]:
         with self._condition:
-            if self._extensions is not None:
-                expired = time.monotonic() >= self._expires_at
-                if expired and self._refreshing is None:
+            now = time.monotonic()
+            if self._extensions is not None and now < self._expires_at:
+                return self._snapshot(stale=self._last_error is not None)
+            if self._extensions is not None and now <= self._sync_after:
+                if self._refreshing is None:
                     refresh = _Refresh()
                     threading.Thread(
                         target=self._refresh, args=(refresh,), name="phonebook-refresh", daemon=True,
                     ).start()
                     self._refreshing = refresh
-                return self._snapshot(stale=expired or self._last_error is not None)
+                return self._snapshot(stale=True)
 
-            # A retry can start before a cold-start waiter reacquires the lock.
+            # A retry can start before a waiter reacquires the lock.
             if self._refreshing is not None:
                 refresh = self._refreshing
                 self._condition.wait_for(lambda: self._refreshing is not refresh)
-                if refresh.error is not None or self._extensions is None:
+                if refresh.snapshot is None:
                     raise UpstreamError(refresh.error or "Could not load phonebook")
-                return self._snapshot(stale=False)
+                return refresh.snapshot
             refresh = self._refreshing = _Refresh()
 
         return self._refresh(refresh)
@@ -77,17 +82,19 @@ class ExtensionCache:
                 self._metadata = metadata
                 self._updated_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
                 self._expires_at = time.monotonic() + self.ttl_seconds
+                self._sync_after = self._expires_at + BACKGROUND_REFRESH_WINDOW_SECONDS
                 self._last_error = None
-                return self._snapshot(stale=False)
+                refresh.snapshot = self._snapshot(stale=False)
+                return refresh.snapshot
         except (ConfigurationError, UpstreamError) as error:
             with self._condition:
                 refresh.error = self._last_error = str(error)
                 if self._extensions is None:
                     raise
                 self._expires_at = time.monotonic() + self.ttl_seconds
-                stale = self._snapshot(stale=True)
+                refresh.snapshot = self._snapshot(stale=True)
             LOGGER.warning("Serving stale phonebook: %s", error)
-            return stale
+            return refresh.snapshot
         finally:
             with self._condition:
                 self._refreshing = None

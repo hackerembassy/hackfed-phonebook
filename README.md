@@ -180,16 +180,19 @@ The JSON and XML endpoints share one snapshot. Concurrent requests wait for
 the same initial fetch. If that fetch fails, all callers waiting for it
 receive HTTP 502, even if a later request has already started a retry.
 
-After `CACHE_TTL_SECONDS` (60 seconds by default), the next request starts
-one background refresh and immediately returns the previous snapshot.
-All three endpoints keep serving that snapshot until the refresh finishes.
-`GET /extensions` reports `"stale": true` during this time and preserves
-the original `updated_at`. A successful refresh replaces the contacts and
-exchange details together.
+The snapshot expires after `CACHE_TTL_SECONDS` (60 seconds by default).
+For the first 10 minutes after expiry, requests immediately return the
+previous snapshot and start one background refresh if none is running.
+Once the snapshot has been stale for more than 10 minutes, requests wait
+for a refresh, sharing any fetch already in progress. A successful refresh
+replaces the contacts and exchange details together.
 
-If FreePBX fails, the snapshot stays stale. The next request after another
-cache interval starts a retry. `GET /health` reports whether a snapshot exists
-and whether the last refresh failed, without waiting for FreePBX or Hackfed.
+If a refresh fails, callers receive the previous snapshot. The next request
+after one cache interval retries the fetch. A failed refresh does not reset
+the 10-minute window. `GET /extensions` reports `"stale": true` and preserves
+the original `updated_at` whenever it serves stale data. `GET /health` reports
+whether a snapshot exists and whether the last refresh failed, without
+waiting for FreePBX or Hackfed.
 
 ## Yealink W52 remote phonebook
 
