@@ -33,7 +33,7 @@ HACKFED_EXCHANGE_ID=primary
 explicitly if this PBX uses a different exchange.
 
 If `HACKFED_ORG_ID` is unset or blank, the service skips Hackfed entirely.
-The JSON response contains only `extensions`, `updated_at`, `stale` and
+The JSON response contains only `$schema`, `extensions`, `updated_at`, `stale` and
 `timezone`. Both XML phonebooks use short local numbers, including leading
 zeros.
 
@@ -144,10 +144,22 @@ Stop it with:
 podman-compose down
 ```
 
-Example response for `GET /extensions`
+### GET /extensions
+
+`GET /extensions.schema.json` serves the [JSON Schema](phonebook/extensions.schema.json)
+as `application/schema+json` without contacting FreePBX or Hackfed.
+Each `GET /extensions` response includes a `$schema` reference. It points to
+`/extensions.schema.json` for HTTP 200 and `/extensions.schema.json#/$defs/error`
+for HTTP 502 when no snapshot is available.
+
+The server uses the schema to select the fields it publishes for the directory
+and each contact. The test suite validates the complete responses against it.
+
+Example response with Hackfed metadata
 
 ```json
 {
+  "$schema": "/extensions.schema.json",
   "timezone": "+04",
   "org_id": "xkem",
   "org_name": "Hacker Embassy",
@@ -319,11 +331,15 @@ Application logic is grouped in the `phonebook` package:
 - `renderers.py`: Yealink and Poly XML formats and device limits.
 - `server.py`: HTTP routes, responses, and server construction.
 
-The installed `freepbx-phonebook` command and `python app.py` remain unchanged.
+The container runs `python app.py` directly from the copied source files.
 
 ## Test
 
+Install the test dependencies in a virtual environment. The service itself
+uses only the Python standard library.
+
 ```bash
+python -m pip install --group test
 python -m unittest discover -s tests -v
 ```
 

@@ -7,12 +7,15 @@ import unittest
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import datetime
 from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import MagicMock, PropertyMock, patch
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs
 from urllib.request import urlopen
+
+from jsonschema import Draft202012Validator, FormatChecker
 
 from phonebook.cache import ExtensionCache
 from phonebook.config import Config
@@ -21,7 +24,18 @@ from phonebook.extensions import hidden_extensions, normalize_extensions, phone_
 from phonebook.freepbx import FreePBXClient
 from phonebook.hackfed import Exchange, fetch_exchange
 from phonebook.renderers import render_c60_phonebook, render_yealink_phonebook
-from phonebook.server import create_server, make_handler
+from phonebook.server import EXTENSIONS_SCHEMA, create_server, make_handler
+
+
+FORMATS = FormatChecker()
+
+
+@FORMATS.checks("date-time", raises=ValueError)
+def is_datetime(value):
+    return isinstance(value, str) and datetime.fromisoformat(value).tzinfo is not None
+
+
+EXTENSIONS_VALIDATOR = Draft202012Validator(EXTENSIONS_SCHEMA, format_checker=FORMATS)
 
 
 def wait_for_refresh(cache):
@@ -463,6 +477,7 @@ class HackfedTests(unittest.TestCase):
             with urlopen(f"http://127.0.0.1:{service.server_port}/extensions") as response:
                 payload = json.load(response)
             thread.join()
+            EXTENSIONS_VALIDATOR.validate(payload)
             return payload
 
     def test_only_visible_extensions_are_listed_for_the_selected_exchange(self):
@@ -492,7 +507,8 @@ class HackfedTests(unittest.TestCase):
                 base_url = f"http://127.0.0.1:{service.server_port}"
                 with urlopen(base_url + "/extensions") as response:
                     payload = json.load(response)
-                self.assertEqual(set(payload), {"extensions", "updated_at", "stale", "timezone"})
+                EXTENSIONS_VALIDATOR.validate(payload)
+                self.assertEqual(set(payload), {"$schema", "extensions", "updated_at", "stale", "timezone"})
                 self.assertEqual(payload["extensions"], client.fetch_extensions.return_value)
                 for path, selector in (("/yealink.xml", "DirectoryEntry/Telephone"),
                                        ("/poly/000000000000-directory.xml", "item_list/item/ct")):
@@ -505,7 +521,7 @@ class HackfedTests(unittest.TestCase):
 
     def test_flat_extensions_include_local_dial_strings_and_allow_empty_directory(self):
         client = MagicMock()
-        for contacts in ([], [{"extension": "001"}, {"extension": "*123"}, {"extension": "local"}]):
+        for contacts in ([], [{"extension": number, "name": number} for number in ("001", "*123", "local")]):
             client.fetch_extensions.return_value = contacts
             with patch("phonebook.hackfed._opener.open", return_value=self.response(hackfed_payload())):
                 payload = self.read_extensions(self.config, client)
@@ -986,6 +1002,73 @@ class ApiIntegrationTests(unittest.TestCase):
         self.assertFalse(payload["stale"])
         self.assertIsNotNone(payload["updated_at"])
 
+    def test_extensions_schema_endpoint_does_not_fetch_upstream(self):
+        with urlopen(f"http://127.0.0.1:{self.service.server_port}/extensions.schema.json") as response:
+            self.assertEqual(response.headers.get_content_type(), "application/schema+json")
+            body = response.read()
+            self.assertEqual(int(response.headers["Content-Length"]), len(body))
+            self.assertEqual(json.loads(body), EXTENSIONS_SCHEMA)
+        self.fetch_extensions.assert_not_called()
+        self.hackfed.assert_not_called()
+
+    def test_extensions_schema(self):
+        Draft202012Validator.check_schema(EXTENSIONS_SCHEMA)
+        with urlopen(f"http://127.0.0.1:{self.service.server_port}/extensions") as response:
+            snapshot = json.load(response)
+        local = {key: snapshot[key] for key in ("$schema", "timezone", "updated_at", "stale", "extensions")}
+        for key in local:
+            with self.subTest(missing=key):
+                self.assertFalse(EXTENSIONS_VALIDATOR.is_valid({k: v for k, v in local.items() if k != key}))
+        for key in ("org_name", "exchange_id", "prefix"):
+            with self.subTest(field=key):
+                partial = {**local, key: snapshot[key]}
+                self.assertFalse(EXTENSIONS_VALIDATOR.is_valid(partial))
+                EXTENSIONS_VALIDATOR.validate({**partial, "org_id": snapshot["org_id"]})
+        for fields in (
+            {"$schema": "/unknown.json"},
+            {"stale": 1}, {"updated_at": "today"}, {"updated_at": "2026-02-29T00:00:00Z"},
+            {"prefix": "+012"}, {"internal": "private"},
+            {"extensions": [{"extension": "001"}]},
+            {"extensions": [{"extension": 1, "name": "Alice"}]},
+            {"extensions": [{"extension": "001", "name": "Alice", "description": "private"}]},
+        ):
+            with self.subTest(fields=fields):
+                self.assertFalse(EXTENSIONS_VALIDATOR.is_valid({**snapshot, **fields}))
+
+    def test_extensions_only_publishes_schema_fields(self):
+        expected = {"$schema": "/extensions.schema.json", **self.cache.get()}
+        url = f"http://127.0.0.1:{self.service.server_port}/extensions"
+        with self.assertNoLogs("phonebook", level="WARNING"), urlopen(url) as response:
+            self.assertEqual(json.load(response), expected)
+        snapshot = {
+            **expected,
+            "$schema": "/unknown.json",
+            "internal": "private",
+            "extensions": [{**expected["extensions"][0], "description": "private"}],
+        }
+        with patch.object(self.cache, "get", return_value=snapshot):
+            with self.assertLogs("phonebook", level="WARNING") as logs, urlopen(url) as response:
+                self.assertEqual(json.load(response), expected)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("internal", logs.output[0])
+        self.assertIn("extensions[].description", logs.output[0])
+        self.assertNotIn("private", logs.output[0])
+        self.assertIn("internal", snapshot)
+        self.assertIn("description", snapshot["extensions"][0])
+
+    def test_extensions_initial_failure(self):
+        with patch.object(self.fetch_extensions, "side_effect", UpstreamError("temporary failure")):
+            with self.assertRaises(HTTPError) as caught:
+                urlopen(f"http://127.0.0.1:{self.service.server_port}/extensions")
+            with caught.exception as response:
+                self.assertEqual(response.code, 502)
+                payload = json.load(response)
+                Draft202012Validator(EXTENSIONS_SCHEMA["$defs"]["error"]).validate(payload)
+                self.assertEqual(payload, {
+                    "$schema": "/extensions.schema.json#/$defs/error",
+                    "error": "temporary failure",
+                })
+
     def test_extensions_preserves_metadata_on_stale_snapshots(self):
         url = f"http://127.0.0.1:{self.service.server_port}/extensions"
         extensions = [{"extension": "001", "name": "Alice"}]
@@ -1001,8 +1084,11 @@ class ApiIntegrationTests(unittest.TestCase):
                 stale = json.load(response)
             wait_for_refresh(self.cache)
 
+        EXTENSIONS_VALIDATOR.validate(fresh)
+        EXTENSIONS_VALIDATOR.validate(stale)
         self.assertTrue(fresh["updated_at"].endswith("Z"))
         self.assertEqual(fresh, {
+            "$schema": "/extensions.schema.json",
             "org_name": "Hacker Embassy",
             "org_id": "xkem",
             "timezone": "+04",

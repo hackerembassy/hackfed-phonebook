@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GET /extensions — HTTP 200",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["$schema", "timezone", "updated_at", "stale", "extensions"],
+  "properties": {
+    "$schema": { "const": "/extensions.schema.json" },
+    "timezone": {
+      "type": "string",
+      "description": "OS time zone at the last successful refresh, or an empty string if unavailable.",
+      "examples": ["+04", "UTC"]
+    },
+    "org_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Configured Hackfed organization ID, included even if the directory lookup fails."
+    },
+    "org_name": { "type": "string", "minLength": 1 },
+    "exchange_id": { "type": "string", "minLength": 1 },
+    "prefix": {
+      "type": "string",
+      "pattern": "^\\+[1-9][0-9]*$",
+      "description": "Dialing prefix for the selected exchange."
+    },
+    "updated_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{6})?Z$",
+      "description": "UTC time of the last successful refresh."
+    },
+    "stale": {
+      "type": "boolean",
+      "description": "True while a refresh is in progress or when the last refresh failed."
+    },
+    "extensions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["extension", "name"],
+        "properties": {
+          "extension": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Original local dial string without the exchange prefix applied.",
+            "examples": ["001", "*123", "sip:alice@example.org"]
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Display name, falling back to the dial string."
+          }
+        }
+      }
+    }
+  },
+  "dependentRequired": {
+    "org_name": ["org_id"],
+    "exchange_id": ["org_id"],
+    "prefix": ["org_id"]
+  },
+  "$defs": {
+    "error": {
+      "title": "GET /extensions — HTTP 502",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["$schema", "error"],
+      "properties": {
+        "$schema": { "const": "/extensions.schema.json#/$defs/error" },
+        "error": { "type": "string" }
+      }
+    }
+  }
+}
