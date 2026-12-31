@@ -1027,7 +1027,7 @@ class ApiIntegrationTests(unittest.TestCase):
         for fields in (
             {"$schema": "/unknown.json"},
             {"stale": 1}, {"updated_at": "today"}, {"updated_at": "2026-02-29T00:00:00Z"},
-            {"prefix": "+012"}, {"internal": "private"},
+            {"prefix": "+012"}, {"prefix": "+7509101\n"}, {"internal": "private"},
             {"extensions": [{"extension": "001"}]},
             {"extensions": [{"extension": 1, "name": "Alice"}]},
             {"extensions": [{"extension": "001", "name": "Alice", "description": "private"}]},

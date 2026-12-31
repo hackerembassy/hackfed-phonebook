@@ -133,6 +133,11 @@ reliably indicate whether an extension belongs in a phonebook.
 
 ## Run
 
+Run the service in a container or set the required environment variables and
+run `python app.py` from the repository root with Python 3.11 or later.
+Installing the service as a Python package (`pip install .`) is neither
+required nor supported.
+
 ```bash
 podman-compose up --build -d
 curl http://localhost:8080/extensions
